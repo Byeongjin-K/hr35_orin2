@@ -162,6 +162,18 @@ def test_missing_selected_topics_are_reported_not_dropped(topic_list, qtbot):
     assert '/lidar_boom/points' in topic_list.get_selected_topics(include_missing=True)
 
 
+def test_many_missing_topics_do_not_widen_the_list(topic_list):
+    """A profile loaded before its sensors are up must not push the settings panel away."""
+    width = topic_list.minimumSizeHint().width()
+    missing = [f'/lidar_cabin/a/topic/not/up/yet/number_{i}' for i in range(150)]
+
+    topic_list.set_selected_topics(missing)
+
+    assert topic_list.get_missing_selected() == sorted(missing)
+    assert topic_list.minimumSizeHint().width() <= width + 300
+    assert topic_list.selection_label.toolTip().split('\n') == sorted(missing)
+
+
 def _hz_column(widget):
     """Hz text of every topic row on screen."""
     shown = {}

@@ -321,13 +321,16 @@ class TopicListWidget(QWidget):
         count = len(self.get_selected_topics())
         missing = self.get_missing_selected()
         if missing:
+            # The names go in the tooltip: on one unwrapped line they set the label's
+            # minimum width, and 5 missing topics pushed the settings panel off screen.
             self.selection_label.setText(
-                f"{count} topics selected + {len(missing)} selected but not available now: "
-                + ", ".join(missing)
+                f"{count} topics selected + {len(missing)} selected but not available now"
             )
+            self.selection_label.setToolTip("\n".join(missing))
             self.selection_label.setStyleSheet("color: #c0392b; font-weight: bold;")
         else:
             self.selection_label.setText(f"{count} topics selected")
+            self.selection_label.setToolTip("")
             self.selection_label.setStyleSheet("color: #666; font-weight: bold;")
 
     def set_selected_topics(self, topic_names):
