@@ -8,4 +8,8 @@ export CYCLONEDDS_URI="${CYCLONEDDS_URI:-file:///home/kimm/repos/ontariotech_koc
 source /opt/ros/humble/setup.bash
 source "$HOME/robot_ws/install/setup.bash"
 source "$HOME/hr35/install/setup.bash"  # excavator_msgs types, as for baggui
+# Message-only overlay: control_msgs 4.9.0 and orin1's excavator_msgs (OpenLeveling), so ros2 bag
+# record can load the upper_controller action feedback types (2026-12-03). Built with colcon there.
+OVERLAY="$HOME/bagcli_msgs_ws/install/setup.bash"
+[ -f "$OVERLAY" ] && source "$OVERLAY"
 exec python3 -m ros2_bag_gui.cli "$@"
