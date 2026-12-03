@@ -95,7 +95,11 @@ lidar_boom:
       # persist_config[optional]: request the sensor to persist settings
       persist_config: false
       # attempt_config[optional]: attempting to reconnect to the sensor after connection loss
-      attempt_reconnect: false
+      # 2026-12-02: false -> true. 붐 라이다 링크가 끊긴 동안 CONFIGURE 가 실패하면(시작 시, 또는
+      # poll_client 오류 누적 뒤 자체 reset_sensor 의 DEACTIVATE->CLEANUP->CONFIGURE 단계)
+      # false 에서는 unconfigured 로 멈춰 수동 재실행해야 했다(12-02 15:25/15:26/15:40 실패).
+      # true 면 dormant_period_between_reconnects(1 s) 간격으로 CONFIGURE->ACTIVATE 를 재시도한다.
+      attempt_reconnect: true
       # dormant_period_between_reconnects[optional]: wait time in seconds between reconnection attempts
       dormant_period_between_reconnects: 1.0
       # max_failed_reconnect_attempts[optional]: maximum number of attempts
