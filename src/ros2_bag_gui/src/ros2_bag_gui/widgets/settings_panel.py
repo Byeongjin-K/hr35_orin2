@@ -297,6 +297,29 @@ class SettingsPanel(QWidget):
         self.camera_mode_combo.setCurrentIndex(idx if available else 0)
         return available
 
+    def apply_profile(self, profile) -> bool:
+        """Show a profile's settings, all but its output path.
+
+        Returns False if its camera mode needs the ZED SDK and it is not there.
+        """
+        self.session_name_edit.setText(profile.session_name_template)
+        self.split_size_spin.setValue(profile.max_bag_size_gb)
+        if profile.split_mode is not None:
+            self.split_combo.setCurrentIndex({"size": 0, "time": 1, "none": 2}.get(profile.split_mode, 0))
+        if profile.split_time_minutes is not None:
+            self.split_time_spin.setValue(profile.split_time_minutes)
+        self.set_lidar_modes(profile.lidar_boom_mode, profile.lidar_cabin_mode)
+        for sensor, on in (profile.sensors or {}).items():
+            if sensor in self.sensor_checks:
+                self.sensor_checks[sensor].setChecked(bool(on))
+        camera_mode_ok = self.set_camera_mode(profile.camera_mode)
+        if profile.svo2_camera_serial is not None:
+            self.svo2_camera_combo.blockSignals(True)  # saved once below
+            self._fill_svo2_cameras(profile.svo2_camera_serial)
+            self.svo2_camera_combo.blockSignals(False)
+        self._on_settings_changed()
+        return camera_mode_ok
+
     def _fill_svo2_cameras(self, selected: str) -> None:
         """List the connected ZED cameras; a chosen one that is not connected stays chosen."""
         combo = self.svo2_camera_combo

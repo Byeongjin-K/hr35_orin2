@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 # sync_info.json has no "format_version" was written before the field existed
 # and follows 1.0.0. Raise this whenever the output format or its meaning
 # changes, together with the version of docs/DATA_FORMAT.md.
-SYNC_INFO_FORMAT_VERSION = '1.1.0'
+SYNC_INFO_FORMAT_VERSION = '1.2.0'
 
 
 def logger_commit() -> str:

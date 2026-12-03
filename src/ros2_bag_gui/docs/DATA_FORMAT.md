@@ -1,6 +1,6 @@
 # 2026-10-23 Excavator Dataset: Data Guide
 
-Version 1.1.0 (2026-10-26). Describes the sessions ros2_bag_gui records. The reference dataset is the 2026-10-23 share package (recorded with commit cbd1702, `sync_info.json` format 1.0.0); its README.md and versions.md travel with the data. The tools named below are in this package's `scripts/` folder (`tools/` in a share package).
+Version 1.2.0 (2026-11-26). Describes the sessions ros2_bag_gui records. The reference dataset is the 2026-10-23 share package (recorded with commit cbd1702, `sync_info.json` format 1.0.0); its README.md and versions.md travel with the data. The tools named below are in this package's `scripts/` folder (`tools/` in a share package).
 
 ## 1. What this data is
 
@@ -240,6 +240,9 @@ A summary file written when recording stops. It isn't a frame pairing table. Cou
 | `data_sources.rosbag.topic_count` | Topic count in the original bag |
 | `data_sources.pointcloud.file_count` | Number of LAZ files saved |
 | `data_sources.pointcloud.dropped_frames` | Frames dropped by the LAZ writer. Not the same as packet loss |
+| `data_sources.pointcloud.topics.<topic>.frame_sizes` | Each frame size (`width` x `height`) and the stamp it began at (`from_stamp_ns`). More than one entry means the LiDAR mode changed during the recording (e.g. 512x10 to 1024x10). Format 1.2.0 and later |
+| `data_sources.pointcloud.topics.<topic>.outages`, `longest_outage_s` | How often the LiDAR sent nothing for 2 s or more, and the longest such gap. The bag misses the same time. Format 1.2.0 and later |
+| `data_sources.pointcloud.topics.<topic>.duplicate_stamps` | Frames whose stamp was already taken. Such a file is named 1 ns later, so the name can be off by a few ns. Format 1.2.0 and later |
 | `data_sources.svo2.path` | Original SVO2 file name |
 | `topic_message_counts` | Per-topic message counts in the original bag. Includes excluded topics |
 | `forced_stop`, `stop_reason` | Whether it was force-stopped, and why |
@@ -249,5 +252,6 @@ A summary file written when recording stops. It isn't a frame pairing table. Cou
 
 ## Version history
 
+- 1.2.0 (2026-11-26): per LAZ topic, `sync_info.json` gains `frame_sizes`, `outages`, `longest_outage_s` and `duplicate_stamps`. A LAZ frame whose stamp is already taken is no longer overwritten but named 1 ns later.
 - 1.1.0 (2026-10-26): `sync_info.json` gains `format_version` and `logger_commit` (ros2_bag_gui 15d22a6).
 - 1.0.0 (2026-10-26): first version, written for the 2026-10-23 dataset.

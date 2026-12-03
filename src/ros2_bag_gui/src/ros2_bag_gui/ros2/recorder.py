@@ -5,8 +5,9 @@ import contextlib
 import ctypes
 import shutil
 import threading
+import time
 from datetime import datetime
-from typing import List, Dict, Optional, Tuple
+from typing import Any, List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 from PySide6.QtCore import QObject, Signal, Slot
 
@@ -24,6 +25,7 @@ from ros2_bag_gui.zed.svo_writer import SVO2WriterThread, SVO2Config
 from ros2_bag_gui.zed.sdk_check import is_zed_sdk_available, list_zed_cameras
 from ros2_bag_gui.zed.camera_names import camera_label, camera_names_by_serial, camera_position
 from ros2_bag_gui.logging_config import get_logger
+from ros2_bag_gui.responsive_wait import wait_responsive
 
 logger = get_logger(__name__)
 
@@ -173,6 +175,9 @@ class Recorder(QObject):
     # than a start; timing out here would report a recording as forced-stopped.
     SVO_STOP_TIMEOUT_S = 30.0
     MIN_FREE_BYTES = 1024**3  # below this, Start is refused
+    # A lidar silent this long is an outage: its driver stalled or restarted (2026-11-26:
+    # 4-5 s gaps, once 408 s, with the bag missing the same frames)
+    LAZ_OUTAGE_S = 2.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -191,6 +196,11 @@ class Recorder(QObject):
         # (per-lidar modes, camera mode) really in effect
         self._effective_modes = (dict(DEFAULT_LIDAR_MODES), "bag")
         self._laz_groups = set()  # lidars whose LAZ subscription really started
+        self._laz_topics: List[str] = []  # ...and their topics
+        self._laz_last_frame: Dict[str, float] = {}  # topic -> monotonic time of its last frame
+        self._laz_watch_since = 0.0  # when the LAZ subscriptions started
+        self._laz_outages: Dict[str, Dict[str, Any]] = {}  # topic -> {'count', 'longest_s', 'since'}
+        self._laz_outage_reported = False
         self._notices: List[str] = []
         self._laz_error_reported = False
         self._stuck_threads: List[object] = []
@@ -311,8 +321,7 @@ class Recorder(QObject):
             # IMUs, ...). What is in the bag is read from it at Stop.
             self.recording_started.emit()
             for notice in notices:
-                logger.warning(notice)
-                self.warning_occurred.emit(notice)
+                self._warn(notice)
             return True
 
         except SvoDriverBusy:
@@ -360,17 +369,55 @@ class Recorder(QObject):
         Catches a recorder that has not exited but cannot record: a process
         suspended by a signal keeps its pid, and nothing else notices.
         """
-        if not self._recording.is_set() or self._bag_proc is None:
+        if not self._recording.is_set():
+            return
+        self._check_laz_outages()
+        if self._bag_proc is None:
             return
         if not self._bag_proc.is_suspended:
             self._suspension_reported = False
         elif not self._suspension_reported:
             self._suspension_reported = True
-            self.warning_occurred.emit(
+            self._warn(
                 "ros2 bag record is suspended (stopped by a signal): nothing is being "
                 f"recorded. Resume it with: kill -CONT {self._bag_proc.pid} "
                 "or press Stop and start a new recording."
             )
+
+    def _check_laz_outages(self) -> None:
+        """Say at once when a lidar recorded to LAZ goes silent, not only at Stop.
+
+        A flapping driver goes silent hundreds of times a session: the first outage
+        is shown, every one is logged, and Stop sums them up.
+        """
+        now = time.monotonic()
+        for topic in self._laz_topics:
+            last = self._laz_last_frame.get(topic, self._laz_watch_since)
+            outage = self._laz_outages.setdefault(topic, {'count': 0, 'longest_s': 0.0, 'since': None})
+            if now - last >= self.LAZ_OUTAGE_S and outage['since'] is None:
+                outage['since'] = last
+                outage['count'] += 1
+                logger.warning("No point cloud from %s for %.0f s", topic, now - last)
+                if not self._laz_outage_reported:
+                    self._laz_outage_reported = True
+                    self._warn(
+                        f"No point cloud from {topic} for {now - last:.0f} s: the lidar sends "
+                        "nothing (its driver may have stopped or be restarting). Recording goes "
+                        "on, but these frames are missing. Later outages are logged and "
+                        "counted at Stop.")
+            elif now - last < self.LAZ_OUTAGE_S and outage['since'] is not None:
+                self._close_laz_outage(topic, last)
+                logger.info("Point clouds from %s arrive again", topic)
+
+    def _close_laz_outage(self, topic: str, until: float) -> None:
+        outage = self._laz_outages[topic]
+        outage['longest_s'] = max(outage['longest_s'], until - outage['since'])
+        outage['since'] = None
+
+    def _warn(self, message: str) -> None:
+        """Recording goes on, but not as asked: logged here once, shown by the GUI."""
+        logger.warning(message)
+        self.warning_occurred.emit(message)
 
     def _retire_thread(self, thread) -> None:
         """Stop a writer thread; keep it referenced if it will not stop.
@@ -481,12 +528,12 @@ class Recorder(QObject):
         srv_type = get_service(srv_type_name)
         client = node.create_client(srv_type, name, callback_group=ReentrantCallbackGroup())
         try:
-            if not client.wait_for_service(timeout_sec=self.SERVICE_TIMEOUT_S):
+            if not wait_responsive(client.service_is_ready, self.SERVICE_TIMEOUT_S):
                 return False, "its service is not available"
             answered = threading.Event()
             future = client.call_async(srv_type.Request(**fields))
             future.add_done_callback(lambda _future: answered.set())
-            if not answered.wait(timeout_s):
+            if not wait_responsive(answered.is_set, timeout_s):
                 return False, f"no answer within {timeout_s:.0f} s"
             response = future.result()
             return response.success, response.message
@@ -497,12 +544,16 @@ class Recorder(QObject):
         """Ask ZED drivers to stop recording SVO2; return what failed."""
         failures = []
         for path in paths:
-            ok, message = self._call_service(
-                node, 'std_srvs/srv/Trigger', f'{path}/stop_svo_rec',
-                timeout_s=self.SVO_STOP_TIMEOUT_S)
+            try:
+                ok, message = self._call_service(
+                    node, 'std_srvs/srv/Trigger', f'{path}/stop_svo_rec',
+                    timeout_s=self.SVO_STOP_TIMEOUT_S)
+                running = ok or path in self._svo2_drivers(node)
+            except Exception as e:  # the GUI's ROS node is gone: the driver may still record
+                ok, message, running = False, f"the GUI has no ROS connection: {e}", True
             if ok:
                 continue
-            if path not in self._svo2_drivers(node):
+            if not running:
                 # Seen on this robot: the driver died inside its own stop (SIGSEGV in
                 # the SVO2 encoder teardown). The file is closed, the camera is gone.
                 failures.append(
@@ -562,6 +613,10 @@ class Recorder(QObject):
     def _start_lidar_recording(self, config, session_folder, node, cb_group, notices) -> set:
         """Start LAZ recording if asked for; return the lidar topics that must stay in the bag."""
         self._laz_groups = set()
+        self._laz_topics = []
+        self._laz_last_frame = {}
+        self._laz_outages = {}
+        self._laz_outage_reported = False
         laz_topics = [
             t['name'] for t in config.topics
             if should_record_lidar_laz(t['name'], config.lidar_modes)
@@ -578,6 +633,7 @@ class Recorder(QObject):
         self._laz_writer = LAZWriterThread(pointcloud_dir, parent=None, topic_subdirs=subdirs)
         self._laz_writer.error_occurred.connect(self._on_laz_error)
         self._laz_writer.dropped.connect(self._on_laz_dropped)
+        self._laz_writer.frame_size_changed.connect(self._on_laz_frame_size_changed)
         self._laz_writer.start()
         logger.info("LAZ writer started: %s", pointcloud_dir)
 
@@ -587,8 +643,10 @@ class Recorder(QObject):
                 continue
             if self._create_laz_subscription(node, topic['name'], topic['type'], cb_group):
                 self._laz_groups.add(lidar_group_of(topic['name']))
+                self._laz_topics.append(topic['name'])
             else:
                 failed.add(topic['name'])
+        self._laz_watch_since = time.monotonic()
         if failed:
             notices.append(
                 f"LAZ recording could not subscribe to {', '.join(sorted(failed))}. "
@@ -643,9 +701,20 @@ class Recorder(QObject):
                 consequence = "The frames are still recorded into the bag."
             else:
                 consequence = "These frames are lost: in LAZ mode the lidar is not in the bag."
-            self.warning_occurred.emit(
+            self._warn(
                 f"LAZ writing cannot keep up: point cloud frames are being dropped. {consequence}"
             )
+
+    @Slot(str, str, str)
+    def _on_laz_frame_size_changed(self, topic: str, old: str, new: str):
+        """The lidar was reconfigured mid-recording: this session holds frames of both sizes."""
+        if not self._recording.is_set():
+            return
+        message = (f"{topic} changed its frame size from {old} to {new} during the recording "
+                   "(the lidar mode was changed). The session holds frames of both sizes; "
+                   "sync_info.json lists them.")
+        self._notices.append(message)
+        self._warn(message)
 
     def _destroy_subscriptions(self, node):
         if node is not None:
@@ -681,7 +750,7 @@ class Recorder(QObject):
 
     def _report_bag_warnings(self, lines: List[str]):
         self._bag_warning_reported = True  # one dialog per phase; all lines go to the log and sync_info
-        self.warning_occurred.emit(
+        self._warn(
             "ros2 bag record reported a problem: " + " ".join(lines[:6]) + " "
             "Data may be missing from the bag. "
             "All recorder messages are in the log and in sync_info.json."
@@ -748,6 +817,7 @@ class Recorder(QObject):
     def _on_laz_raw(self, topic_name: str, raw_bytes, msg_class):
         if not self._recording.is_set() or self._laz_writer is None:
             return
+        self._laz_last_frame[topic_name] = time.monotonic()
         try:
             self._laz_writer.enqueue_raw(bytes(raw_bytes), msg_class, topic_name)
         except Exception as e:
@@ -765,88 +835,120 @@ class Recorder(QObject):
 
     def _finish_session(self, node, failure: Optional[str], forced_reason: Optional[str] = None) -> str:
         self._recording.clear()
-        session_folder = ""
+        errors: List[str] = []
 
-        try:
-            self._destroy_subscriptions(node)
+        def step(what: str, action) -> None:
+            # One step that fails (e.g. the ROS node is gone) must not keep the others
+            # from closing their files, writing sync_info and saying the recording ended.
+            try:
+                action()
+            except Exception as e:
+                logger.exception("Stop: %s failed", what)
+                errors.append(f"{what}: {e}")
 
-            if self._laz_writer is not None:
-                laz = self._laz_writer
-                self._retire_thread(laz)
-                missing = laz.missing_frames()
-                topics = {}
-                for topic in sorted(set(laz.file_counts) | set(missing)):
-                    topics[topic] = {
-                        'path': os.path.join('pointcloud', laz.subdir_for(topic), ''),
-                        'file_count': laz.file_counts.get(topic, 0),
-                    }
-                    if topic in missing:
-                        topics[topic]['missing_frames_est'] = missing[topic][0]
-                self._laz_summary = {
-                    'dropped_frames': laz.drop_count,
-                    'write_errors': laz.error_count,
-                    'topics': topics,
-                }
-                gaps = [f"{topic}: about {n} of {expected} frames"
-                        for topic, (n, expected) in sorted(missing.items()) if n]
-                logger.info("LAZ writer stopped: %d files, %d frames dropped, %d errors",
-                            laz.file_count, laz.drop_count, laz.error_count)
-                if laz.drop_count or laz.error_count or gaps:
-                    message = (
-                        f"LAZ recording is incomplete: {laz.drop_count} frames dropped, "
-                        f"{laz.error_count} write errors, {laz.file_count} files written."
-                    )
-                    if gaps:
-                        # Lost on the way, or dropped from the writer's full queue
-                        message += (" Missing between the frames received, going by their "
-                                    "time stamps: " + "; ".join(gaps) + ".")
-                    logger.warning(message)
-                    self.warning_occurred.emit(message)
-                self._laz_writer = None
+        closing: Dict[str, Optional[str]] = {}
+        step("removing the LAZ subscriptions", lambda: self._destroy_subscriptions(node))
+        step("closing the LAZ files", self._finish_laz)
+        step("closing the bag", lambda: closing.update(bag=self._finish_bag(failure is None)))
+        failure = failure or closing.get('bag')
+        # The drivers' files first: they are the ones a camera session teardown can abort
+        step("stopping the ZED drivers' SVO2", lambda: self._finish_driver_svo2(node))
+        step("closing the SVO2 files", self._end_svo2_recordings)
+        session_folder = self._generate_session_path()
+        if session_folder:
+            step("writing sync_info.json",
+                 lambda: self._write_sync_info(session_folder, failure or forced_reason))
+        self.recording_stopped.emit()
 
-            if self._bag_proc is not None:
-                said_before = len(self._bag_warnings)
-                was_alive = self._bag_proc.stop()
-                if failure is None and not was_alive:
-                    failure = (
-                        "ros2 bag record had already ended before Stop. "
-                        "The end of this session is missing from the bag."
-                        f"\n\nDetails: {self._bag_proc.exit_description}"
-                    )
-                elif failure is None and self._bag_proc.killed_on_stop:
-                    failure = (
-                        "ros2 bag record did not close the bag in time and was killed. "
-                        "The bag has no metadata.yaml and its last seconds may be missing. "
-                        "Recover it with: ros2 bag reindex -s sqlite3 <session>/rosbag"
-                    )
-                said_while_closing = self._bag_warnings[said_before:]
-                if said_while_closing:
-                    # e.g. "Cache buffers lost messages per topic: ... Total lost: N"
-                    self._report_bag_warnings(said_while_closing)
-                logger.info("ros2 bag record stopped")
-                self._bag_proc = None
-
-            # The drivers' files first: they are the ones a camera session teardown can abort
-            self._driver_stop_failures = self._stop_driver_svo2(node, self._driver_svo)
-            for failure in self._driver_stop_failures:
-                logger.error(failure)
-                self.warning_occurred.emit(failure)
-            self._driver_svo = []
-            self._end_svo2_recordings()
-
-            if self._config:
-                session_folder = self._generate_session_path()
-                self._write_sync_info(session_folder, failure or forced_reason)
-
-            self.recording_stopped.emit()
-
-        except Exception as e:
-            self.error_occurred.emit(f"Error stopping recording: {e}")
-
+        if errors:
+            self.error_occurred.emit("Error stopping recording: " + "; ".join(errors))
         if failure is not None:
             self.error_occurred.emit(failure)
-
         return session_folder
+
+    def _finish_laz(self) -> None:
+        laz, self._laz_writer = self._laz_writer, None
+        if laz is None:
+            return
+        self._retire_thread(laz)
+        now = time.monotonic()
+        for topic, outage in self._laz_outages.items():
+            if outage['since'] is not None:  # still silent at Stop
+                self._close_laz_outage(topic, now)
+        missing = laz.missing_frames()
+        sizes = laz.frame_sizes
+        duplicates = laz.duplicate_stamps
+        topics = {}
+        for topic in sorted(set(laz.file_counts) | set(missing) | set(self._laz_topics)):
+            outage = self._laz_outages.get(topic, {'count': 0, 'longest_s': 0.0})
+            topics[topic] = {
+                'path': os.path.join('pointcloud', laz.subdir_for(topic), ''),
+                'file_count': laz.file_counts.get(topic, 0),
+                'frame_sizes': sizes.get(topic, []),
+                'duplicate_stamps': duplicates.get(topic, 0),
+                'outages': outage['count'],
+                'longest_outage_s': round(outage['longest_s'], 1),
+            }
+            if topic in missing:
+                topics[topic]['missing_frames_est'] = missing[topic][0]
+        self._laz_summary = {
+            'dropped_frames': laz.drop_count,
+            'write_errors': laz.error_count,
+            'topics': topics,
+        }
+        gaps = [f"{topic}: about {n} of {expected} frames"
+                for topic, (n, expected) in sorted(missing.items()) if n]
+        silent = [f"{topic}: {t['outages']} times, longest {t['longest_outage_s']:.0f} s"
+                  for topic, t in topics.items() if t['outages']]
+        logger.info("LAZ writer stopped: %d files, %d frames dropped, %d errors",
+                    laz.file_count, laz.drop_count, laz.error_count)
+        if laz.drop_count or laz.error_count or gaps or silent:
+            message = (
+                f"LAZ recording is incomplete: {laz.drop_count} frames dropped, "
+                f"{laz.error_count} write errors, {laz.file_count} files written."
+            )
+            if gaps:
+                # Lost on the way, or dropped from the writer's full queue
+                message += (" Missing between the frames received, going by their "
+                            "time stamps: " + "; ".join(gaps) + ".")
+            if silent:
+                message += (f" The lidar sent nothing for {self.LAZ_OUTAGE_S:.0f} s or more: "
+                            + "; ".join(silent) + ".")
+            self._warn(message)
+
+    def _finish_bag(self, judge: bool) -> Optional[str]:
+        """Close the bag; when judge is set, return why its end may be missing."""
+        proc, self._bag_proc = self._bag_proc, None
+        if proc is None:
+            return None
+        said_before = len(self._bag_warnings)
+        was_alive = proc.stop()
+        failure = None
+        if judge and not was_alive:
+            failure = (
+                "ros2 bag record had already ended before Stop. "
+                "The end of this session is missing from the bag."
+                f"\n\nDetails: {proc.exit_description}"
+            )
+        elif judge and proc.killed_on_stop:
+            failure = (
+                "ros2 bag record did not close the bag in time and was killed. "
+                "The bag has no metadata.yaml and its last seconds may be missing. "
+                "Recover it with: ros2 bag reindex -s sqlite3 <session>/rosbag"
+            )
+        said_while_closing = self._bag_warnings[said_before:]
+        if said_while_closing:
+            # e.g. "Cache buffers lost messages per topic: ... Total lost: N"
+            self._report_bag_warnings(said_while_closing)
+        logger.info("ros2 bag record stopped")
+        return failure
+
+    def _finish_driver_svo2(self, node) -> None:
+        paths, self._driver_svo = self._driver_svo, []
+        self._driver_stop_failures = self._stop_driver_svo2(node, paths)
+        for message in self._driver_stop_failures:
+            logger.error(message)
+            self.warning_occurred.emit(message)
 
     def _end_svo2_recordings(self) -> None:
         """Close this session's SVO2 files; their cameras stay open for the next session."""
@@ -914,6 +1016,11 @@ class Recorder(QObject):
     @property
     def is_recording(self) -> bool:
         return self._recording.is_set()
+
+    @property
+    def laz_bytes(self) -> int:
+        """Size of this recording's LAZ files so far; 0 when none are written."""
+        return self._laz_writer.bytes_written if self._laz_writer is not None else 0
 
     @property
     def session_path(self) -> str:

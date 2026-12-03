@@ -24,6 +24,14 @@ def test_set_stopped_state(status_panel):
     status_panel.set_state(RecordingState.STOPPED)
     assert status_panel.state_label.text() == "Stopped"
 
+def test_free_space_is_watched_between_recordings(status_panel):
+    states = []
+    for state in (RecordingState.READY, RecordingState.RECORDING,
+                  RecordingState.STOPPED, RecordingState.ERROR):
+        status_panel.set_state(state)
+        states.append(status_panel._timer.isActive())
+    assert states == [True, True, True, True]
+
 def test_elapsed_timer(status_panel, qtbot):
     status_panel.set_state(RecordingState.RECORDING)
     status_panel._elapsed_seconds = 90

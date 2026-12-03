@@ -69,7 +69,7 @@ class FakeClient:
     def __init__(self, service):
         self._service = service
 
-    def wait_for_service(self, timeout_sec=None):
+    def service_is_ready(self):
         return self._service is not None
 
     def call_async(self, request):

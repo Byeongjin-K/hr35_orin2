@@ -2,7 +2,7 @@
 import os
 import json
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from typing import Optional
 from datetime import datetime
 
@@ -18,6 +18,11 @@ class RecordingProfile:
     lidar_boom_mode: str = "bag"           # "bag", "laz", "both"
     lidar_cabin_mode: str = "bag"          # "bag", "laz", "both"
     camera_mode: str = "bag"               # "bag", "svo2", "both"
+    # None: a profile saved before these were stored; loading it leaves them as they are
+    split_mode: Optional[str] = None       # "size", "time", "none"
+    split_time_minutes: Optional[int] = None
+    sensors: Optional[dict] = None         # sensor switch -> on, e.g. {'lidar_boom': True}
+    svo2_camera_serial: Optional[str] = None  # "" = the first camera that opens
     created_at: str = ""                   # ISO timestamp
     updated_at: str = ""                   # ISO timestamp
 
@@ -124,19 +129,7 @@ class ProfileManager:
     
     def set_default_profile(self, profile: RecordingProfile) -> str:
         """Save a profile as the default (name='default')."""
-        default_profile = RecordingProfile(
-            name='default',
-            selected_topics=profile.selected_topics,
-            save_path=profile.save_path,
-            session_name_template=profile.session_name_template,
-            max_bag_size_gb=profile.max_bag_size_gb,
-            lidar_boom_mode=profile.lidar_boom_mode,
-            lidar_cabin_mode=profile.lidar_cabin_mode,
-            camera_mode=profile.camera_mode,
-            created_at=profile.created_at,
-            updated_at=profile.updated_at
-        )
-        return self.save_profile(default_profile)
+        return self.save_profile(replace(profile, name='default'))
     
     @staticmethod
     def sanitize_filename(name: str) -> str:

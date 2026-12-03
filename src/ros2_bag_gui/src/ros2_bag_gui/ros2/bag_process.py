@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from PySide6.QtCore import QObject, QProcess, Signal
 from ros2_bag_gui.logging_config import get_logger
+from ros2_bag_gui.responsive_wait import wait_responsive
 
 logger = get_logger(__name__)
 
@@ -151,9 +152,7 @@ class BagProcess(QObject):
 
         waited = 0
         last_size = self._bag_bytes()
-        while not self._proc.waitForFinished(self.STOP_POLL_MS):
-            if self._proc.state() == QProcess.ProcessState.NotRunning:
-                break
+        while not wait_responsive(self._finished, self.STOP_POLL_MS / 1000):
             waited += self.STOP_POLL_MS
             size = self._bag_bytes()
             writing = size != last_size
@@ -167,6 +166,10 @@ class BagProcess(QObject):
                 self._proc.waitForFinished(3000)
                 break
         return was_alive
+
+    def _finished(self) -> bool:
+        return (self._proc.state() == QProcess.ProcessState.NotRunning
+                or self._proc.waitForFinished(0))
 
     def _bag_bytes(self) -> int:
         try:

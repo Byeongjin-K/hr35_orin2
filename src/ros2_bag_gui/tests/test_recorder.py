@@ -230,10 +230,17 @@ class TestRecorderProcessLifecycle:
         assert sync['data_sources']['rosbag']['topic_count'] == 1  # the topics asked for
         assert recorder.last_bag_counts is None
 
-    def test_start_is_refused_when_the_disk_is_nearly_full(self, qtbot, tmp_path, fake_node, fake_ros2, monkeypatch):
+    @staticmethod
+    def _recorder_sees_a_nearly_full_disk(monkeypatch):
+        """Only the recorder's: patched in shutil itself, a status panel left alive by an earlier
+        test saw it on its 1 s timer and opened a modal warning, which aborted the run."""
         from collections import namedtuple
         usage = namedtuple('usage', 'total used free')
-        monkeypatch.setattr('shutil.disk_usage', lambda path: usage(400 * 1024**2, 0, 400 * 1024**2))
+        monkeypatch.setattr('ros2_bag_gui.ros2.recorder.shutil', SimpleNamespace(
+            disk_usage=lambda path: usage(400 * 1024**2, 0, 400 * 1024**2)))
+
+    def test_start_is_refused_when_the_disk_is_nearly_full(self, qtbot, tmp_path, fake_node, fake_ros2, monkeypatch):
+        self._recorder_sees_a_nearly_full_disk(monkeypatch)
         recorder, log = _recorder_with_log()
 
         assert recorder.start_recording(_config(tmp_path), fake_node) is False
@@ -245,9 +252,7 @@ class TestRecorderProcessLifecycle:
 
     def test_disk_reason_survives_a_session_folder_that_already_holds_data(
             self, qtbot, tmp_path, fake_node, fake_ros2, monkeypatch):
-        from collections import namedtuple
-        usage = namedtuple('usage', 'total used free')
-        monkeypatch.setattr('shutil.disk_usage', lambda path: usage(400 * 1024**2, 0, 400 * 1024**2))
+        self._recorder_sees_a_nearly_full_disk(monkeypatch)
         session = tmp_path / 'out' / 'recording_2026-01-01_00-00-00_t'
         session.mkdir(parents=True)
         leftover = session / 'rosbag_0.db3'
@@ -573,16 +578,16 @@ OUSTER_CLOUD = {'name': '/ouster/points', 'type': 'sensor_msgs/msg/PointCloud2'}
 CABIN_CLOUD = {'name': '/lidar_cabin/points', 'type': 'sensor_msgs/msg/PointCloud2'}
 
 
-def _cloud_bytes(stamp_sec):
-    """A serialized two-point PointCloud2, as the LAZ subscription receives it."""
+def _cloud_bytes(stamp_sec, width=2):
+    """A serialized PointCloud2 of width points, as the LAZ subscription receives it."""
     import numpy as np
     from rclpy.serialization import serialize_message
     from sensor_msgs.msg import PointCloud2, PointField
     msg = PointCloud2()
     msg.header.stamp.sec = stamp_sec
-    msg.height, msg.width, msg.point_step, msg.row_step, msg.is_dense = 1, 2, 12, 24, True
+    msg.height, msg.width, msg.point_step, msg.row_step, msg.is_dense = 1, width, 12, 12 * width, True
     msg.fields = [PointField(name=n, offset=4 * i, datatype=7, count=1) for i, n in enumerate('xyz')]
-    msg.data = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32).tobytes()
+    msg.data = np.arange(1, 3 * width + 1, dtype=np.float32).tobytes()
     return serialize_message(msg)
 
 
@@ -899,6 +904,71 @@ class TestSideRecorders:
         assert pointcloud['dropped_frames'] == 0
         assert any('about 2 of 6 frames' in w for w in session.log['warnings'])
 
+    def test_a_lidar_that_goes_silent_is_reported_while_recording(self, session, monkeypatch):
+        import ros2_bag_gui.ros2.recorder as recorder_module
+        clock = [100.0]
+        monkeypatch.setattr(recorder_module, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        session.start([STATUS, BOOM_CLOUD], lidar_modes={'boom': 'laz'})
+        frame = _laz_callback(session.node, BOOM_CLOUD['name'])
+        recorder, warnings = session.recorder, session.log['warnings']
+
+        def at(t, send=None):
+            clock[0] = t
+            if send is not None:
+                frame(_cloud_bytes(send))
+            recorder.check_health()
+
+        at(100.5, send=1_700_000_000)
+        at(101.0)
+        quiet = len(warnings)
+        at(103.0)  # silent for 2.5 s
+        at(104.0)
+        shown_once = len(warnings) - quiet
+        at(104.2, send=1_700_000_001)  # back after 3.7 s
+        at(107.0)  # a second outage: logged, not shown
+        shown_after_second = len(warnings) - quiet
+        recorder.stop_recording()
+
+        topic = _sync_info(recorder)['data_sources']['pointcloud']['topics'][BOOM_CLOUD['name']]
+        assert (shown_once, shown_after_second) == (1, 1)
+        assert topic['outages'] == 2
+        assert topic['longest_outage_s'] == pytest.approx(3.7, abs=0.05)
+        assert any('2 times' in w for w in warnings)
+
+    def test_a_frame_size_change_is_noted(self, qtbot, session):
+        session.start([STATUS, BOOM_CLOUD], lidar_modes={'boom': 'laz'})
+        frame = _laz_callback(session.node, BOOM_CLOUD['name'])
+        frame(_cloud_bytes(1_700_000_000, width=2))
+        frame(_cloud_bytes(1_700_000_001, width=4))  # the lidar mode was changed
+        qtbot.waitUntil(lambda: any('frame size' in w for w in session.log['warnings']), timeout=5000)
+        session.recorder.stop_recording()
+
+        info = _sync_info(session.recorder)
+        sizes = info['data_sources']['pointcloud']['topics'][BOOM_CLOUD['name']]['frame_sizes']
+        assert [(s['width'], s['height']) for s in sizes] == [(2, 1), (4, 1)]
+        assert sizes[1]['from_stamp_ns'] == 1_700_000_001 * 10**9
+        assert any('from 2x1 to 4x1' in n for n in info['notices'])
+
+    def test_a_stamp_sent_twice_keeps_both_frames(self, session):
+        session.start([STATUS, BOOM_CLOUD], lidar_modes={'boom': 'laz'})
+        frame = _laz_callback(session.node, BOOM_CLOUD['name'])
+        frame(_cloud_bytes(1_700_000_000))
+        frame(_cloud_bytes(1_700_000_000))
+        session.recorder.stop_recording()
+
+        names = sorted(os.path.basename(f) for f in _laz_files(session.recorder))
+        topic = _sync_info(session.recorder)['data_sources']['pointcloud']['topics'][BOOM_CLOUD['name']]
+        assert names == [f'{1_700_000_000 * 10**9}.laz', f'{1_700_000_000 * 10**9 + 1}.laz']
+        assert topic['duplicate_stamps'] == 1
+
+    def test_laz_size_is_known_without_listing_the_folder(self, qtbot, session):
+        session.start([STATUS, BOOM_CLOUD], lidar_modes={'boom': 'laz'})
+        _laz_callback(session.node, BOOM_CLOUD['name'])(_cloud_bytes(1_700_000_000))
+
+        qtbot.waitUntil(lambda: session.recorder.laz_bytes > 0, timeout=5000)
+        on_disk = sum(os.path.getsize(f) for f in _laz_files(session.recorder))
+        assert session.recorder.laz_bytes == on_disk
+
     @pytest.mark.parametrize("publishers, expected", [
         (['RELIABLE'], 'RELIABLE'),                    # the Ouster driver
         (['RELIABLE', 'BEST_EFFORT'], 'BEST_EFFORT'),  # reliable would not match the second
@@ -1045,6 +1115,26 @@ class TestSideRecorders:
         assert len(recorder.driver_stop_failures) == 1
         assert 'ros2 service call /zedx_cabin/zedx_cabin_node/stop_svo_rec' in recorder.driver_stop_failures[0]
         assert warnings == recorder.driver_stop_failures
+
+    def test_stop_without_a_ros_node_still_closes_the_session(
+            self, qtbot, tmp_path, fake_node, fake_ros2, monkeypatch):
+        _fake_zed_sdk(monkeypatch, cameras=[('49749405', 'ZED X', False)])
+        _fake_zed_driver(fake_node)
+        recorder, log = _recorder_with_log()
+        config = RecordingConfig(
+            topics=[], output_path=str(tmp_path / 'out'), session_name='t', camera_mode='svo2')
+        assert recorder.start_recording(config, fake_node) is True
+
+        def gone(*_args, **_kwargs):
+            raise RuntimeError('node destroyed')
+        monkeypatch.setattr(fake_node, 'create_client', gone)
+        recorder.stop_recording(fake_node)
+
+        assert log['stopped'] == 1
+        assert not recorder.is_recording
+        assert os.path.exists(os.path.join(recorder.session_path, 'sync_info.json'))
+        assert len(recorder.driver_stop_failures) == 1
+        assert 'ros2 service call /zedx_cabin/zedx_cabin_node/stop_svo_rec' in recorder.driver_stop_failures[0]
 
     def test_the_camera_stays_open_between_recordings(
             self, qtbot, tmp_path, fake_node, fake_ros2, monkeypatch):

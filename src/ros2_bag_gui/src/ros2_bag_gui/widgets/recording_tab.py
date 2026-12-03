@@ -1,10 +1,11 @@
 """Recording tab widget that composes all recording-related widgets."""
+import contextlib
 import glob
 import os
 import shutil
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox,
-    QLabel, QInputDialog, QMessageBox, QSplitter, QGroupBox
+    QLabel, QInputDialog, QMessageBox, QSplitter, QGroupBox, QScrollArea, QApplication
 )
 from PySide6.QtCore import Qt, Signal, QTimer
 from typing import Dict, List, Optional
@@ -47,6 +48,7 @@ class RecordingTab(QWidget):
     recording_start_requested = Signal(object)  # Emits recording config dict
     recording_stop_requested = Signal()
     recording_active_changed = Signal(bool)  # True while a recording is running
+    busy_changed = Signal(bool)  # True while a recording is being started or stopped
 
     # Below this share of the rate measured before Start, a topic is reported as slow
     SLOW_TOPIC_SHARE = 0.6
@@ -59,8 +61,10 @@ class RecordingTab(QWidget):
         self._measured_hz: Dict[str, float] = {}
         self._measured_gb_per_hour: Dict[str, float] = {}  # kept like the rates, for the Start question
         self._seen_topics: set[str] = set()  # a sensor switch ticks a topic the first time it shows up
+        self._busy = False
         self._setup_ui()
         self._camera_mode = self.settings_panel.get_settings().camera_mode
+        self.status_panel.set_target_path(self.settings_panel.get_settings().output_path)
         self._connect_signals()
         self._load_profile_list()
         self._setup_ros2()
@@ -138,13 +142,21 @@ class RecordingTab(QWidget):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
         
-        # Settings panel
+        # Settings and status scroll when the window is too low for them; squeezed
+        # below their size, the settings boxes drew their rows over each other.
+        panels = QWidget()
+        panels_layout = QVBoxLayout(panels)
+        panels_layout.setContentsMargins(0, 0, 0, 0)
         self.settings_panel = SettingsPanel()
-        right_layout.addWidget(self.settings_panel)
-        
-        # Recording status panel
+        panels_layout.addWidget(self.settings_panel)
         self.status_panel = RecordingStatusPanel()
-        right_layout.addWidget(self.status_panel)
+        panels_layout.addWidget(self.status_panel, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(panels)
+        right_layout.addWidget(scroll, 1)
         
         # Start/Stop buttons
         button_layout = QHBoxLayout()
@@ -240,11 +252,13 @@ class RecordingTab(QWidget):
             if self._recorder.is_recording:
                 # The bag is written by its own process and goes on. What ran
                 # on this node does not: live counts and LAZ recording.
-                self._on_recorder_warning(
+                lost = (
                     "The GUI lost its ROS2 connection while recording. The bag goes on, "
                     "but the live counts have stopped and LAZ point clouds are no longer "
                     "written. Stop, restart the GUI and start a new recording."
                 )
+                logger.warning(lost)
+                self._on_recorder_warning(lost)
     
     def _on_hz_updated(self, hz_map: Dict[str, float]):
         """Keep the rates measured before Start: at Stop they say what the bag should hold."""
@@ -273,11 +287,12 @@ class RecordingTab(QWidget):
         self._ros2_thread.set_hz_topics(self.topic_list.get_selected_topics(include_missing=True))
 
     def _on_topics_discovered(self, topics: List[Dict]):
+        count = len(topics)
+        if count != len(self._topics):  # every 5 s: log a change, not each refresh
+            logger.info("Discovered %d topics", count)
         self.set_topics(topics)
         self._tick_new_sensor_topics(self._known_topics())
-        count = len(topics)
         self.connection_label.setText(f"✅ ROS2 Connected ({count} topics)")
-        logger.info(f"Discovered {count} topics")
     
     def _selection(self) -> set[str]:
         return set(self.topic_list.get_selected_topics(include_missing=True))
@@ -416,11 +431,10 @@ class RecordingTab(QWidget):
 
         session_path = self._recorder.session_path
         if session_path:
-            rosbag_dir = os.path.join(session_path, 'rosbag')
-            pc_dir = os.path.join(session_path, 'pointcloud')
-
-            rosbag_bytes = self._dir_size(rosbag_dir)
-            pc_bytes = self._dir_size(pc_dir)
+            rosbag_bytes = self._dir_size(os.path.join(session_path, 'rosbag'))
+            # Not by listing pointcloud/: with a file per frame that took 140 ms each
+            # second on the GUI thread after 40 minutes (23,000 files, 2026-11-26).
+            pc_bytes = self._recorder.laz_bytes
             svo2_bytes = sum(os.path.getsize(p) for p in glob.glob(os.path.join(session_path, '*.svo2')))
             self.status_panel.update_storage_sizes(rosbag_bytes, pc_bytes, svo2_bytes)
     
@@ -442,8 +456,7 @@ class RecordingTab(QWidget):
         QMessageBox.critical(self, "Recording Error", error_msg)
     
     def _on_recorder_warning(self, message: str):
-        """Recording goes on, but not the way it was asked for."""
-        logger.warning("Recording warning: %s", message)
+        """Recording goes on, but not the way it was asked for (the recorder logs it)."""
         self.status_panel.add_notice(message)
         QMessageBox.warning(self, "Recording Warning", message)
 
@@ -452,6 +465,10 @@ class RecordingTab(QWidget):
         self.start_btn.setEnabled(not recording)
         self.stop_btn.setEnabled(recording)
         self.reset_btn.setEnabled(not recording)
+        # A running recording keeps the settings it started with: changed now they
+        # would not reach it, and a new path would move the disk watch off its disk.
+        self.settings_panel.setEnabled(not recording)
+        self.load_profile_btn.setEnabled(not recording)
         self.recording_active_changed.emit(recording)
 
     def cleanup(self):
@@ -645,9 +662,10 @@ class RecordingTab(QWidget):
                 return
         
         self.status_panel.clear_notices()
-        success = self._recorder.start_recording(recording_config, node)
-        if not success and self._recorder.busy_svo_drivers:
-            success = self._stop_busy_svo_drivers_and_start(recording_config, node)
+        with self._busy_with_recorder():
+            success = self._recorder.start_recording(recording_config, node)
+            if not success and self._recorder.busy_svo_drivers:
+                success = self._stop_busy_svo_drivers_and_start(recording_config, node)
         if not success:
             return
         
@@ -698,6 +716,28 @@ class RecordingTab(QWidget):
             return False
         return self._recorder.start_recording(config, node)
 
+    @property
+    def is_busy(self) -> bool:
+        """A recording is being started or stopped right now."""
+        return self._busy
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recorder.is_recording
+
+    @contextlib.contextmanager
+    def _busy_with_recorder(self):
+        """Starting and stopping wait for the recorder while the window keeps painting."""
+        self._busy = True
+        self.busy_changed.emit(True)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            yield
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._busy = False
+            self.busy_changed.emit(False)
+
     def _on_stop_clicked(self):
         """Handle stop recording button click."""
         self._stop_recording()
@@ -706,14 +746,17 @@ class RecordingTab(QWidget):
         if not self._recorder.is_recording:
             return
 
+        self.stop_btn.setEnabled(False)
+        self.status_panel.set_state(RecordingState.STOPPING)
         # The recorder keeps the node it started with, so Stop works even if
         # the ROS2 thread has gone away in the meantime.
-        session_folder = self._recorder.stop_recording(self._ros2_thread.node, forced_reason)
+        with self._busy_with_recorder():
+            session_folder = self._recorder.stop_recording(self._ros2_thread.node, forced_reason)
         if session_folder:
             logger.info("Recording saved to: %s", session_folder)
 
         self._set_controls(recording=False)
-        if self.status_panel.state != RecordingState.ERROR:
+        if self.status_panel.state == RecordingState.STOPPING:
             self.status_panel.set_state(RecordingState.STOPPED)
         
         self.recording_stop_requested.emit()
@@ -753,6 +796,10 @@ class RecordingTab(QWidget):
             lidar_boom_mode=settings.lidar_boom_mode,
             lidar_cabin_mode=settings.lidar_cabin_mode,
             camera_mode=settings.camera_mode,
+            split_mode=settings.split_mode,
+            split_time_minutes=settings.split_time_minutes,
+            sensors=self.settings_panel.sensor_switches(),
+            svo2_camera_serial=settings.svo2_camera_serial,
         )
         
         self.profile_manager.save_profile(profile)
@@ -783,19 +830,15 @@ class RecordingTab(QWidget):
         try:
             profile = self.profile_manager.load_profile(profile_name)
             
+            # The output path stays the one last chosen: a profile's save_path is
+            # where it pointed when saved, and loading it sent new sessions there.
+            # The camera mode and the sensor switches tick or untick topics when they
+            # change: set them before the profile's topics, so they are what stays ticked.
+            camera_mode_ok = self.settings_panel.apply_profile(profile)
+
             # Topics of the profile that are not up yet stay selected.
             self.topic_list.set_selected_topics(profile.selected_topics)
             missing_topics = self.topic_list.get_missing_selected()
-            
-            self.settings_panel.path_edit.setText(profile.save_path)
-            self.settings_panel.session_name_edit.setText(profile.session_name_template)
-            self.settings_panel.split_size_spin.setValue(profile.max_bag_size_gb)
-            self.settings_panel.set_lidar_modes(
-                profile.lidar_boom_mode, profile.lidar_cabin_mode)
-            # Load Camera mode
-            camera_mode_ok = self.settings_panel.set_camera_mode(profile.camera_mode)
-            
-            self.settings_panel._on_settings_changed()
             
             message = f"Profile '{profile_name}' loaded successfully."
             if missing_topics:
@@ -818,6 +861,10 @@ class RecordingTab(QWidget):
                 "Profile Not Found",
                 f"Profile '{profile_name}' not found."
             )
+        except (OSError, ValueError, TypeError) as e:  # unreadable, bad JSON, wrong fields
+            logger.error("Profile '%s' could not be loaded: %s", profile_name, e)
+            QMessageBox.warning(
+                self, "Profile Not Loaded", f"Profile '{profile_name}' could not be read:\n{e}")
     
     def _on_delete_profile(self):
         """Delete selected profile."""
@@ -842,7 +889,13 @@ class RecordingTab(QWidget):
         if reply != QMessageBox.StandardButton.Yes:
             return
         
-        if self.profile_manager.delete_profile(profile_name):
+        try:
+            deleted = self.profile_manager.delete_profile(profile_name)
+        except OSError as e:
+            QMessageBox.warning(
+                self, "Delete Failed", f"Failed to delete profile '{profile_name}':\n{e}")
+            return
+        if deleted:
             self._load_profile_list()
             QMessageBox.information(
                 self,

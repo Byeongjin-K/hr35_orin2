@@ -7,6 +7,7 @@ from queue import Queue, Full, Empty
 from dataclasses import dataclass
 from typing import List, Optional, Dict, Tuple
 from PySide6.QtCore import QThread, Signal
+from ros2_bag_gui.responsive_wait import wait_responsive
 
 # Datatype mapping (from sensor_msgs/PointField)
 DTYPE_MAP = {
@@ -57,6 +58,7 @@ class LAZWriterThread(QThread):
     file_written = Signal(str, int)  # path, point_count
     error_occurred = Signal(str)
     dropped = Signal(int)  # drop count
+    frame_size_changed = Signal(str, str, str)  # topic, old and new "<width>x<height>"
     
     QUEUE_MAXSIZE = 100  # ~10 seconds at 10Hz
     
@@ -76,6 +78,11 @@ class LAZWriterThread(QThread):
         self._error_count = 0
         self._file_counts: Dict[str, int] = {}
         self._stamps: Dict[str, List[int]] = {}  # header stamps of the frames that arrived
+        # Per topic: each frame size and the stamp it began at; a driver reconfigured
+        # mid-recording (512x10 -> 1024x10) changes it without a word in the data.
+        self._frame_sizes: Dict[str, List[Dict[str, int]]] = {}
+        self._duplicate_stamps: Dict[str, int] = {}  # frames whose stamp had a file already
+        self._bytes_written = 0
     
     def run(self):
         """Process queue and write LAZ files."""
@@ -120,11 +127,22 @@ class LAZWriterThread(QThread):
                     self._stamps.setdefault(item.topic, []).append(header_ts)
             payload = create_payload_from_msg(msg, ts)
             payload.topic = item.topic
+            self._note_frame_size(item.topic, msg.width, msg.height, ts)
             return payload
         except Exception as e:
             self._error_count += 1
             self.error_occurred.emit(f"LAZ deserialize error: {e}")
             return None
+
+    def _note_frame_size(self, topic: str, width: int, height: int, stamp_ns: int) -> None:
+        sizes = self._frame_sizes.setdefault(topic, [])
+        if sizes and (sizes[-1]['width'], sizes[-1]['height']) == (width, height):
+            return
+        sizes.append({'from_stamp_ns': stamp_ns, 'width': width, 'height': height})
+        if len(sizes) > 1:
+            old = sizes[-2]
+            self.frame_size_changed.emit(
+                topic, f"{old['width']}x{old['height']}", f"{width}x{height}")
 
     def _write_laz(self, payload: PointCloud2Payload):
         try:
@@ -143,11 +161,15 @@ class LAZWriterThread(QThread):
             if len(x) == 0:
                 return
 
-            output_path = os.path.join(
-                self._output_dir,
-                self._topic_subdirs.get(payload.topic, ""),
-                f"{payload.timestamp_ns}.laz"
-            )
+            folder = os.path.join(self._output_dir, self._topic_subdirs.get(payload.topic, ""))
+            stamp = payload.timestamp_ns
+            # A stamp sent twice (seen when a driver restarts) would overwrite a frame:
+            # the later one goes 1 ns on, so names stay integer stamps the tools can read.
+            while os.path.exists(os.path.join(folder, f"{stamp}.laz")):
+                stamp += 1
+            if stamp != payload.timestamp_ns:
+                self._duplicate_stamps[payload.topic] = self._duplicate_stamps.get(payload.topic, 0) + 1
+            output_path = os.path.join(folder, f"{stamp}.laz")
             
             point_format = 1 if intensity is not None else 0
             
@@ -164,6 +186,7 @@ class LAZWriterThread(QThread):
                 las.intensity = (intensity * 65535 / np.nanmax(intensity)).astype(np.uint16)
             
             las.write(output_path)
+            self._bytes_written += os.path.getsize(output_path)
             self._file_count += 1
             self._file_counts[payload.topic] = self._file_counts.get(payload.topic, 0) + 1
             self.file_written.emit(output_path, len(x))
@@ -237,7 +260,7 @@ class LAZWriterThread(QThread):
         """Returns False if the thread is still running after the wait."""
         self._running = False
         self._queue.put(None)
-        return self.wait(10000)
+        return wait_responsive(lambda: not self.isRunning(), 10.0)
     
     @property
     def file_count(self) -> int:
@@ -255,6 +278,19 @@ class LAZWriterThread(QThread):
     def file_counts(self) -> Dict[str, int]:
         """Files written per topic."""
         return dict(self._file_counts)
+
+    @property
+    def bytes_written(self) -> int:
+        """Size of the LAZ files written so far (read live, instead of listing the folder)."""
+        return self._bytes_written
+
+    @property
+    def frame_sizes(self) -> Dict[str, List[Dict[str, int]]]:
+        return {topic: list(sizes) for topic, sizes in self._frame_sizes.items()}
+
+    @property
+    def duplicate_stamps(self) -> Dict[str, int]:
+        return dict(self._duplicate_stamps)
 
     def subdir_for(self, topic: str) -> str:
         return self._topic_subdirs.get(topic, "")

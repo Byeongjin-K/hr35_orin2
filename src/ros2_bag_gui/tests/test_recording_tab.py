@@ -46,6 +46,7 @@ class FakeRecorder:
         self.driver_stop_failures = []
         self.last_duration_s = 60.0
         self.cameras_closed = False
+        self.laz_bytes = 0
 
     @property
     def is_recording(self):
@@ -85,6 +86,7 @@ def recording_tab(qtbot, tmp_path, monkeypatch, fake_node):
     monkeypatch.setattr("ros2_bag_gui.widgets.recording_tab.unloadable_types", lambda topics: {})
     widget = RecordingTab()
     widget._recorder = FakeRecorder()
+    widget.settings_panel.path_edit.setText(str(tmp_path / "recordings"))
     widget.settings_panel._settings_manager.update(output_path=str(tmp_path / "recordings"))
     profiles_dir = str(tmp_path / "profiles")
     widget.profile_manager = widget.profile_manager.__class__(profiles_dir)
@@ -92,7 +94,9 @@ def recording_tab(qtbot, tmp_path, monkeypatch, fake_node):
     widget.set_topics(MOCK_TOPICS)
     # Stop timer to prevent hangs in headless mode
     widget.status_panel._timer.stop()
-    return widget
+    yield widget
+    # It runs between recordings too: left running, it would tick into later tests.
+    widget.status_panel._timer.stop()
 
 
 def test_widget_creation(recording_tab):
@@ -230,6 +234,82 @@ def test_stop_button_updates_ui_state(recording_tab, qtbot):
     assert recording_tab.status_panel._state == RecordingState.STOPPED
 
 
+def test_stop_shows_stopping_while_the_recorder_closes(recording_tab, qtbot):
+    recording_tab.topic_list.set_selected_topics(['/tf'])
+    recording_tab._on_start_clicked()
+    recording_tab.status_panel._timer.stop()
+    seen = []
+    stop = recording_tab._recorder.stop_recording
+
+    def closing(*args):
+        seen.append((recording_tab.status_panel.state, recording_tab.is_busy,
+                     recording_tab.stop_btn.isEnabled()))
+        return stop(*args)
+    recording_tab._recorder.stop_recording = closing
+
+    recording_tab._on_stop_clicked()
+
+    assert seen == [(RecordingState.STOPPING, True, False)]
+    assert recording_tab.status_panel.state == RecordingState.STOPPED
+    assert not recording_tab.is_busy
+
+
+def test_profile_keeps_split_switches_and_svo2_camera(recording_tab, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ("full", True))
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args, **kwargs: None)
+    panel = recording_tab.settings_panel
+    panel.split_combo.setCurrentIndex(1)
+    panel.split_time_spin.setValue(12)
+    panel.sensor_checks['lidar_cabin'].setChecked(False)
+    panel._fill_svo2_cameras('45233238')
+    panel._on_settings_changed()
+    recording_tab._on_save_profile()
+
+    panel.split_combo.setCurrentIndex(0)
+    panel.split_time_spin.setValue(30)
+    panel.sensor_checks['lidar_cabin'].setChecked(True)
+    panel._fill_svo2_cameras('')
+    recording_tab.profile_combo.setCurrentIndex(recording_tab.profile_combo.findText("full"))
+    recording_tab._on_load_profile()
+
+    s = panel.get_settings()
+    assert (s.split_mode, s.split_time_minutes, s.lidar_cabin_enabled, s.svo2_camera_serial) == (
+        "time", 12, False, '45233238')
+
+
+def test_profile_saved_before_these_settings_leaves_them_alone(recording_tab, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args, **kwargs: None)
+    panel = recording_tab.settings_panel
+    panel.split_combo.setCurrentIndex(1)
+    panel.sensor_checks['lidar_cabin'].setChecked(False)
+    recording_tab.profile_manager.save_profile(RecordingProfile(name="old", selected_topics=[]))
+    recording_tab._load_profile_list()
+    recording_tab.profile_combo.setCurrentIndex(recording_tab.profile_combo.findText("old"))
+
+    recording_tab._on_load_profile()
+
+    s = panel.get_settings()
+    assert (s.split_mode, s.lidar_cabin_enabled) == ("time", False)
+
+
+def test_settings_are_locked_while_recording_and_kept_after_stop(recording_tab, qtbot):
+    panel = recording_tab.settings_panel
+    before = (panel.path_edit.text(), panel.get_settings().output_path)
+    recording_tab.topic_list.set_selected_topics(['/tf'])
+
+    recording_tab._on_start_clicked()
+    recording_tab.status_panel._timer.stop()
+    locked = (recording_tab.settings_panel.isEnabled(), recording_tab.load_profile_btn.isEnabled())
+    recording_tab._on_stop_clicked()
+
+    assert locked == (False, False)
+    assert recording_tab.settings_panel.isEnabled()
+    assert recording_tab.load_profile_btn.isEnabled()
+    assert (panel.path_edit.text(), panel.get_settings().output_path) == before
+
+
 def test_recorder_error_leaves_recording_state(recording_tab, qtbot, monkeypatch):
     """When the recorder reports that it is no longer recording, the screen says so."""
     from PySide6.QtWidgets import QMessageBox
@@ -326,16 +406,52 @@ def test_load_profile(recording_tab, qtbot, monkeypatch):
     
     index = recording_tab.profile_combo.findText("test_load_profile")
     recording_tab.profile_combo.setCurrentIndex(index)
+    panel = recording_tab.settings_panel
+    chosen = (panel.path_edit.text(), panel.get_settings().output_path)
     
     recording_tab._on_load_profile()
     
-    assert recording_tab.settings_panel.path_edit.text() == "/tmp/test_load"
+    assert (panel.path_edit.text(), panel.get_settings().output_path) == chosen
     assert recording_tab.settings_panel.session_name_edit.text() == "loaded_session"
     assert recording_tab.settings_panel.split_size_spin.value() == 5.0
     
     selected_topics = recording_tab.topic_list.get_selected_topics()
     assert MOCK_TOPICS[0]['name'] in selected_topics
     assert MOCK_TOPICS[1]['name'] in selected_topics
+
+
+def test_load_profile_keeps_its_topics_when_it_changes_the_camera_mode(recording_tab, qtbot, monkeypatch):
+    """Going from SVO2 to the profile's bag mode ticks no camera image the profile left out."""
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args, **kwargs: None)
+    monkeypatch.setattr(recording_tab.settings_panel, '_zed_available', True)
+    image = '/zedx_boom/zed_node/left/image_rect_color/compressed'
+    recording_tab.set_topics(MOCK_TOPICS + [
+        {'name': image, 'type': 'sensor_msgs/msg/CompressedImage', 'hz': 15.0, 'category': 'zed'}])
+    recording_tab.settings_panel.set_camera_mode('svo2')
+    recording_tab.profile_manager.save_profile(RecordingProfile(
+        name="bag_profile", selected_topics=['/tf'], save_path="/tmp/test_load", camera_mode="bag"))
+    recording_tab._load_profile_list()
+    recording_tab.profile_combo.setCurrentIndex(recording_tab.profile_combo.findText("bag_profile"))
+
+    recording_tab._on_load_profile()
+
+    assert recording_tab.settings_panel.get_settings().camera_mode == "bag"
+    assert recording_tab.topic_list.get_selected_topics(include_missing=True) == ['/tf']
+
+
+def test_point_cloud_size_comes_from_the_recorder_not_the_folder(recording_tab, tmp_path):
+    recording_tab.topic_list.set_selected_topics(['/tf'])
+    recording_tab._on_start_clicked()
+    recording_tab.status_panel._timer.stop()
+    (tmp_path / 'pointcloud').mkdir()
+    (tmp_path / 'pointcloud' / '1.laz').write_bytes(b'x' * 999)  # not read
+    recording_tab._recorder.session_path = str(tmp_path)
+    recording_tab._recorder.laz_bytes = 2048
+
+    recording_tab._update_recording_stats()
+
+    assert recording_tab.status_panel.pointcloud_size.text() == "PointCloud: 2.0 KB"
 
 
 def test_load_profile_with_svo2_without_sdk_uses_bag(recording_tab, qtbot, monkeypatch):
@@ -813,14 +929,14 @@ def test_profile_save_load_cycle(recording_tab, qtbot, monkeypatch):
     
     recording_tab.topic_list.tree.topLevelItem(0).setCheckState(0, Qt.CheckState.Unchecked)
     recording_tab.topic_list.tree.topLevelItem(1).setCheckState(0, Qt.CheckState.Unchecked)
-    recording_tab.settings_panel.path_edit.setText("")
+    recording_tab.settings_panel.path_edit.setText("/tmp/chosen_since")
     recording_tab.settings_panel.session_name_edit.setText("")
     
     index = recording_tab.profile_combo.findText("cycle_profile")
     recording_tab.profile_combo.setCurrentIndex(index)
     recording_tab._on_load_profile()
     
-    assert recording_tab.settings_panel.path_edit.text() == "/tmp/cycle_test"
+    assert recording_tab.settings_panel.path_edit.text() == "/tmp/chosen_since"
     assert recording_tab.settings_panel.session_name_edit.text() == "cycle_session"
     assert recording_tab.settings_panel.split_size_spin.value() == 4.5
     

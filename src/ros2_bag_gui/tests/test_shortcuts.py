@@ -1,99 +1,37 @@
-"""Tests for keyboard shortcuts."""
+"""Tests for keyboard shortcuts: they are the menu actions' shortcuts."""
 import pytest
-from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QKeySequence
-from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from ros2_bag_gui.main_window import MainWindow
-from ros2_bag_gui.shortcuts import ShortcutManager
+from ros2_bag_gui.ros2.ros2_thread import ROS2Thread
 
 
 @pytest.fixture
-def app(qtbot):
-    return QApplication.instance() or QApplication([])
-
-
-@pytest.fixture
-def main_window(qtbot):
+def main_window(qtbot, monkeypatch):
+    monkeypatch.setattr(ROS2Thread, "start", lambda self: None)  # no ROS thread outliving the test
     window = MainWindow()
     qtbot.addWidget(window)
     return window
 
 
-def test_shortcut_manager_created(main_window):
-    assert hasattr(main_window, 'shortcut_manager')
-    assert isinstance(main_window.shortcut_manager, ShortcutManager)
-
-
-def test_shortcuts_registered(main_window):
-    shortcuts = main_window.shortcut_manager.get_all_shortcuts()
-    assert 'start_recording' in shortcuts
-    assert 'stop_recording' in shortcuts
-    assert 'quit' in shortcuts
-
-
-def test_start_recording_shortcut_key(main_window):
-    shortcut = main_window.shortcut_manager.get_shortcut('start_recording')
-    assert shortcut is not None
-    assert shortcut.key() == QKeySequence("Ctrl+R")
-
-
-def test_stop_recording_shortcut_key(main_window):
-    shortcut = main_window.shortcut_manager.get_shortcut('stop_recording')
-    assert shortcut is not None
-    assert shortcut.key() == QKeySequence("Ctrl+S")
-
-
-def test_quit_shortcut_key(main_window):
-    shortcut = main_window.shortcut_manager.get_shortcut('quit')
-    assert shortcut is not None
-    assert shortcut.key() == QKeySequence("Ctrl+Q")
-
-
 def test_recording_menu_exists(main_window):
-    menu_bar = main_window.menuBar()
-    actions = menu_bar.actions()
-    menu_titles = [action.text() for action in actions]
+    menu_titles = [action.text() for action in main_window.menuBar().actions()]
     assert '&Recording' in menu_titles
 
 
 def test_start_recording_menu_item(main_window):
-    assert hasattr(main_window, 'start_recording_action')
     assert main_window.start_recording_action.text() == "&Start Recording"
     assert main_window.start_recording_action.shortcut() == QKeySequence("Ctrl+R")
 
 
 def test_stop_recording_menu_item(main_window):
-    assert hasattr(main_window, 'stop_recording_action')
     assert main_window.stop_recording_action.text() == "S&top Recording"
     assert main_window.stop_recording_action.shortcut() == QKeySequence("Ctrl+S")
 
 
-def test_start_recording_signal_emitted(main_window, qtbot):
-    with qtbot.waitSignal(main_window.recording_started, timeout=1000):
-        main_window._on_start_recording()
-
-
-def test_stop_recording_signal_emitted(main_window, qtbot):
-    with qtbot.waitSignal(main_window.recording_stopped, timeout=1000):
-        main_window._on_stop_recording()
-
-
-def test_start_recording_updates_status(main_window):
-    main_window._on_start_recording()
-    assert main_window.status_bar.currentMessage() == "Recording started"
-
-
-def test_stop_recording_updates_status(main_window):
-    main_window._on_stop_recording()
-    assert main_window.status_bar.currentMessage() == "Recording stopped"
-
-
-def test_shortcut_activation_triggers_callback(main_window, qtbot):
-    with qtbot.waitSignal(main_window.recording_started, timeout=1000):
-        shortcut = main_window.shortcut_manager.get_shortcut('start_recording')
-        shortcut.activated.emit()
-
-
-def test_get_nonexistent_shortcut_returns_none(main_window):
-    shortcut = main_window.shortcut_manager.get_shortcut('nonexistent')
-    assert shortcut is None
+def test_each_key_sequence_is_bound_once(main_window):
+    """Two bindings of one key in a window make Qt run neither of them."""
+    keys = [a.shortcut().toString() for a in main_window.findChildren(QAction)
+            if not a.shortcut().isEmpty()]
+    keys += [s.key().toString() for s in main_window.findChildren(QShortcut)]
+    assert sorted(keys) == sorted(set(keys))
+    assert {"Ctrl+R", "Ctrl+S", "Ctrl+Q"} <= set(keys)

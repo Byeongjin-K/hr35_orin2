@@ -3,11 +3,10 @@ from PySide6.QtWidgets import (
     QMainWindow, QTabWidget, QWidget, QVBoxLayout,
     QStatusBar, QMenuBar, QMenu, QLabel, QMessageBox
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
 from .widgets.recording_tab import RecordingTab
 from .widgets.export_tab import ExportTab
-from .shortcuts import ShortcutManager
 from .error_handler import ErrorHandler
 from .logging_config import get_logger
 
@@ -15,9 +14,6 @@ logger = get_logger(__name__)
 
 class MainWindow(QMainWindow):
     """Main application window with Recording and Export tabs."""
-    
-    recording_started = Signal()
-    recording_stopped = Signal()
     
     def __init__(self):
         super().__init__()
@@ -32,7 +28,6 @@ class MainWindow(QMainWindow):
         self._setup_central_widget()
         self._setup_menu_bar()
         self._setup_status_bar()
-        self._setup_shortcuts()
     
     def _resize_to_screen(self):
         from PySide6.QtWidgets import QApplication
@@ -52,6 +47,8 @@ class MainWindow(QMainWindow):
         self.recording_tab = RecordingTab()
         self.recording_tab.recording_start_requested.connect(self._on_recording_start_requested)
         self.recording_tab.recording_stop_requested.connect(self._on_recording_stop_requested)
+        self.recording_tab.busy_changed.connect(self._on_recording_busy_changed)
+        self._close_when_idle = False
         self.tab_widget.addTab(self.recording_tab, "Recording")
         
         self.export_tab = ExportTab()
@@ -97,14 +94,6 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Ready")
     
-    def _setup_shortcuts(self):
-        self.shortcut_manager = ShortcutManager(self)
-        self.shortcut_manager.setup_shortcuts(
-            start_recording_callback=self._on_start_recording,
-            stop_recording_callback=self._on_stop_recording,
-            quit_callback=self.close,
-        )
-    
     def _on_recording_active_changed(self, recording: bool):
         self.start_recording_action.setEnabled(not recording)
         self.stop_recording_action.setEnabled(recording)
@@ -113,24 +102,14 @@ class MainWindow(QMainWindow):
             # disk full): the bar must not go on saying "Recording started".
             self.status_bar.showMessage("Not recording")
 
-    def _on_start_recording(self):
-        self.recording_started.emit()
-        self.status_bar.showMessage("Recording started")
-
-    def _on_stop_recording(self):
-        self.recording_stopped.emit()
-        self.status_bar.showMessage("Recording stopped")
-
     def _on_recording_start_requested(self, config):
         """Handle recording start request from RecordingTab."""
         logger.info(f"Recording started with config: {config}")
-        self.recording_started.emit()
         self.status_bar.showMessage(f"Recording started: {config.get('session_name', 'session')}")
     
     def _on_recording_stop_requested(self):
         """Handle recording stop request from RecordingTab."""
         logger.info("Recording stopped")
-        self.recording_stopped.emit()
         self.status_bar.showMessage("Recording stopped")
     
     def _on_export_completed(self, success: bool, summary: str):
@@ -150,7 +129,27 @@ class MainWindow(QMainWindow):
         """Handle warning signal from ErrorHandler."""
         QMessageBox.warning(self, title, message)
     
+    def _on_recording_busy_changed(self, busy: bool):
+        if not busy and self._close_when_idle:
+            self._close_when_idle = False
+            QTimer.singleShot(0, self.close)
+
     def closeEvent(self, event):
+        if self.recording_tab.is_busy:
+            # Starting or stopping: close once that is done, not halfway through it
+            self._close_when_idle = True
+            event.ignore()
+            return
+        # Ctrl+C, kill and a closed terminal close without asking: nobody may be there to answer
+        if (self.recording_tab.is_recording and not self.property("closing_on_signal")
+                and QMessageBox.question(
+                    self, "Recording Is Running",
+                    "A recording is running. Stop it and quit?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes):
+            event.ignore()
+            return
         try:
             self.recording_tab.cleanup()
         except Exception:

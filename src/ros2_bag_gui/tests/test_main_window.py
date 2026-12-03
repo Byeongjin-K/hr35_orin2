@@ -2,6 +2,7 @@
 import pytest
 from PySide6.QtWidgets import QApplication
 from ros2_bag_gui.main_window import MainWindow
+from ros2_bag_gui.ros2.ros2_thread import ROS2Thread
 
 @pytest.fixture
 def app(qtbot):
@@ -9,8 +10,10 @@ def app(qtbot):
     return QApplication.instance() or QApplication([])
 
 @pytest.fixture
-def main_window(qtbot):
+def main_window(qtbot, monkeypatch):
     """Create main window instance."""
+    # A ROS thread left running when the window goes aborts the test process later.
+    monkeypatch.setattr(ROS2Thread, "start", lambda self: None)
     window = MainWindow()
     qtbot.addWidget(window)
     return window
@@ -43,6 +46,56 @@ def test_ctrl_c_kill_and_a_closed_terminal_close_the_window(qtbot):
     assert all(callable(handler) for handler in handlers)
     cast(Callable[..., object], handlers[1])(signal.SIGTERM, None)
     assert closed == [True]
+
+
+@pytest.mark.parametrize("answer, closed", [("No", False), ("Yes", True)])
+def test_closing_while_recording_asks_first(main_window, monkeypatch, answer, closed):
+    from PySide6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args, **kwargs: (
+        asked.append(True), getattr(QMessageBox.StandardButton, answer))[1])
+    cleaned = []
+    monkeypatch.setattr(main_window.recording_tab, 'cleanup', lambda: cleaned.append(True))
+    monkeypatch.setattr(type(main_window.recording_tab), 'is_recording', property(lambda self: True))
+    main_window.show()
+
+    main_window.close()
+
+    assert asked == [True]
+    assert cleaned == ([True] if closed else [])
+    assert main_window.isVisible() is not closed
+
+
+def test_closing_on_a_signal_does_not_ask(main_window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args, **kwargs: asked.append(True))
+    monkeypatch.setattr(main_window.recording_tab, 'cleanup', lambda: None)
+    monkeypatch.setattr(type(main_window.recording_tab), 'is_recording', property(lambda self: True))
+    main_window.show()
+    main_window.setProperty("closing_on_signal", True)
+
+    main_window.close()
+
+    assert asked == []
+    assert not main_window.isVisible()
+
+
+def test_closing_while_stopping_waits_until_the_stop_is_done(main_window, qtbot, monkeypatch):
+    cleaned = []
+    monkeypatch.setattr(main_window.recording_tab, 'cleanup', lambda: cleaned.append(True))
+    main_window.show()
+    tab = main_window.recording_tab
+    tab._busy = True
+
+    main_window.close()
+    deferred = (main_window.isVisible(), list(cleaned))
+    tab._busy = False
+    tab.busy_changed.emit(False)
+    qtbot.waitUntil(lambda: not main_window.isVisible(), timeout=2000)
+
+    assert deferred == (True, [])
+    assert cleaned == [True]
 
 
 def test_window_title(main_window):

@@ -12,6 +12,7 @@ import shutil
 class RecordingState(Enum):
     READY = "Ready"
     RECORDING = "Recording"
+    STOPPING = "Stopping..."  # closing the bag and the SVO2 files can take a minute
     STOPPED = "Stopped"
     ERROR = "ERROR - NOT RECORDING"
 
@@ -119,8 +120,11 @@ class RecordingStatusPanel(QWidget):
         layout.addWidget(stats_group, 1)
     
     def _setup_timer(self):
+        # Runs all the time: the free space is shown and warned about between
+        # recordings too; the elapsed time counts only while recording.
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_timer_tick)
+        self._timer.start(1000)
     
     def _on_timer_tick(self):
         if self._state == RecordingState.RECORDING:
@@ -153,24 +157,25 @@ class RecordingStatusPanel(QWidget):
             self._update_elapsed_display()
             self._disk_full_reported = False
             self._timer.start(1000)
+        elif state == RecordingState.STOPPING:
+            self.state_label.setStyleSheet(
+                "font-size: 13px; font-weight: bold; color: #e67e22;"
+            )
         elif state == RecordingState.STOPPED:
             self.state_label.setStyleSheet(
                 "font-size: 13px; font-weight: bold; color: #3498db;"
             )
-            self._timer.stop()
         elif state == RecordingState.ERROR:
             self.state_label.setStyleSheet(
                 "font-size: 13px; font-weight: bold; color: white;"
                 " background-color: #c0392b; padding: 2px 6px;"
             )
-            self._timer.stop()
         else:  # READY
             self.state_label.setStyleSheet(
                 "font-size: 13px; font-weight: bold; color: #27ae60;"
             )
             self._elapsed_seconds = 0
             self._update_elapsed_display()
-            self._timer.stop()
             self._update_disk_space(self._target_path)
     
     def add_notice(self, text: str):

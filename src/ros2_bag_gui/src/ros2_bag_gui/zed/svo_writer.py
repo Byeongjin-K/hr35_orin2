@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 
 from ros2_bag_gui.zed.sdk_check import is_zed_sdk_available, get_sl_module
 from ros2_bag_gui.logging_config import get_logger
+from ros2_bag_gui.responsive_wait import wait_responsive
 
 logger = get_logger(__name__)
 
@@ -138,7 +139,7 @@ class SVO2WriterThread(QThread):
         self._running = False
         self._stop_requested = True
         self._wake.set()
-        return self.wait(10_000)  # Wait up to 10 s for graceful shutdown
+        return wait_responsive(lambda: not self.isRunning(), 10.0)
 
     def end_recording(self, timeout_s: float = 10.0) -> bool:
         """Close the SVO2 file and keep the camera open for the next recording.
@@ -153,7 +154,7 @@ class SVO2WriterThread(QThread):
             self._end_requested = True
             self._running = False
         self._wake.set()
-        return self._ended.wait(timeout_s) and self.isRunning()
+        return wait_responsive(self._ended.is_set, timeout_s) and self.isRunning()
 
     def begin_recording(self, output_path: str) -> None:
         """Record the open camera into a new SVO2 file; see wait_until_recording."""
