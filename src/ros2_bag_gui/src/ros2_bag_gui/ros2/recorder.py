@@ -21,6 +21,7 @@ from ros2_bag_gui.ros2.laz_writer import LAZWriterThread
 from ros2_bag_gui.ros2.qos_overrides import (
     OVERRIDES_FILE, mixed_durability_overrides, write_qos_overrides,
 )
+from ros2_bag_gui.ros2.topic_notes import StartPlan
 from ros2_bag_gui.zed.svo_writer import SVO2WriterThread, SVO2Config
 from ros2_bag_gui.zed.sdk_check import is_zed_sdk_available, list_zed_cameras
 from ros2_bag_gui.zed.camera_names import camera_label, camera_names_by_serial, camera_position
@@ -112,6 +113,23 @@ def should_record_lidar_laz(topic_name: str, lidar_modes: Dict[str, str]) -> boo
     if group is None:
         return False
     return lidar_modes.get(group, "bag") in ("laz", "both")
+
+
+def image_of_camera_switched_off(topic: str, cameras: Dict[str, bool]) -> bool:
+    """SVO2 records no camera switched off: its ticked images go into the bag in any camera mode."""
+    position = camera_position(topic.split('/')[1]) if topic.startswith('/zedx_') else None
+    return position is not None and not cameras.get(position, True)
+
+
+def start_plan(topic_names: List[str], lidar_modes: Dict[str, str], camera_mode: str,
+               cameras: Dict[str, bool]) -> StartPlan:
+    """What a Start with these topics and settings is about to record, for the size check."""
+    bag = tuple(n for n in topic_names if should_include_in_rosbag(n, lidar_modes, camera_mode)
+                or image_of_camera_switched_off(n, cameras))
+    laz = [n for n in topic_names if should_record_lidar_laz(n, lidar_modes)]
+    svo2_cameras = sum(cameras.values()) if camera_mode in ("svo2", "both") else 0
+    return StartPlan(bag_topics=bag, laz_and_bag=tuple(n for n in laz if n in bag),
+                     laz_lidars=len(laz), svo2_cameras=svo2_cameras)
 
 
 def unloadable_types(topics: List[Dict[str, str]]) -> Dict[str, str]:

@@ -8,6 +8,10 @@ LAZ_GB_PER_HOUR: Final = 5.3
 SVO2_GB_PER_HOUR: Final = 6.5
 HEAVY_GB_PER_HOUR: Final = 5.0     # one such topic is worth a question at Start
 NOTABLE_GB_PER_HOUR: Final = 1.0   # listed in that question
+# Below this share of the rate measured before Start, a topic is reported as slow
+SLOW_TOPIC_SHARE: Final = 0.6
+SLOW_TOPIC_MIN_HZ: Final = 1.0     # rates below this are too uneven to judge
+SLOW_TOPIC_MIN_S: Final = 5.0      # a recording shorter than this is too short to tell a rate from
 HEAVY_TYPES: Final = frozenset({
     'sensor_msgs/msg/Image',
     'sensor_msgs/msg/CompressedImage',
@@ -110,3 +114,44 @@ def start_report(plan: StartPlan, measured_gb_per_hour: Mapping[str, float], fre
         laz_and_bag=plan.laz_and_bag,
         hours_left=free_bytes / (total * 1e9) if total > 0 else None,
     )
+
+
+def describe_start(report: StartReport) -> list[str]:
+    """The lines of the Start question (GUI) and of the terminal recorder's plan."""
+    lines = []
+    if report.heavy:
+        lines.append("bag에 들어갈 큰 토픽 (Start 전 측정, 시간당):")
+        lines += [f"  {topic}   {size:.1f} GB/h{'  ⚠' if size >= HEAVY_GB_PER_HOUR else ''}"
+                  for topic, size in report.heavy]
+        lines.append("")
+    total = report.bag_gb_per_hour + report.side_gb_per_hour
+    lines.append(f"예상: bag {report.bag_gb_per_hour:.0f} GB/h + LAZ·SVO2 약 "
+                 f"{report.side_gb_per_hour:.0f} GB/h = 약 {total:.0f} GB/h")
+    if report.hours_left is not None:
+        lines.append(f"남은 디스크로 약 {report.hours_left:.1f}시간 녹화할 수 있습니다.")
+    if report.duplicates or report.laz_and_bag:
+        lines.append("")
+        lines.append("같은 데이터를 다른 형태로 두 번 저장합니다:")
+        lines += [f"  {topic}  =  {original}" for topic, original in report.duplicates]
+        lines += [f"  {topic}  (LAZ와 bag 둘 다)" for topic in report.laz_and_bag]
+    return lines
+
+
+def slower_than_measured(bag_counts: Mapping[str, int], measured_hz: Mapping[str, float],
+                         duration_s: float) -> list[str]:
+    """Topics the bag holds far fewer messages of than their rate measured before Start implies.
+
+    Too many subscribers can make a driver (the ZED camera above all) publish
+    slower than it did before Start, and nothing else would say so.
+    """
+    if duration_s < SLOW_TOPIC_MIN_S:
+        return []
+    slow = []
+    for topic, count in sorted(bag_counts.items()):
+        measured = measured_hz.get(topic, 0.0)
+        if not count or measured < SLOW_TOPIC_MIN_HZ:
+            continue
+        recorded = count / duration_s
+        if recorded < SLOW_TOPIC_SHARE * measured:
+            slow.append(f"{topic} {recorded:.1f}Hz of {measured:.1f}Hz")
+    return slow

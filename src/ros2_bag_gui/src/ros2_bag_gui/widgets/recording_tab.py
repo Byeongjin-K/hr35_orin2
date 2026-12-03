@@ -17,22 +17,15 @@ from ros2_bag_gui.config.profiles import ProfileManager, RecordingProfile
 from ros2_bag_gui.ros2.ros2_thread import ROS2Thread
 from ros2_bag_gui.ros2.topic_discovery import TopicDiscoveryManager
 from ros2_bag_gui.ros2.recorder import (
-    Recorder, RecordingConfig, should_include_in_rosbag, should_record_lidar_laz, unloadable_types,
+    Recorder, RecordingConfig, start_plan, unloadable_types,
 )
-from ros2_bag_gui.ros2.topic_notes import StartPlan, gb_per_hour, start_report
+from ros2_bag_gui.ros2.topic_notes import gb_per_hour, slower_than_measured, start_report
 from ros2_bag_gui.widgets.start_check import confirm_start
-from ros2_bag_gui.zed.camera_names import camera_position
 from ros2_bag_gui.ros2.sensor_topics import BAG_IMAGE_MODES, CAMERAS, sensor_of, switch_topics
 from ros2_bag_gui.ros2.bag_process import find_other_recorders
 from ros2_bag_gui.logging_config import get_logger
 
 logger = get_logger(__name__)
-
-
-def _image_of_camera_switched_off(topic: str, cameras: Dict[str, bool]) -> bool:
-    """SVO2 records no camera switched off: its ticked images go into the bag in any camera mode."""
-    position = camera_position(topic.split('/')[1]) if topic.startswith('/zedx_') else None
-    return position is not None and not cameras.get(position, True)
 
 
 class RecordingTab(QWidget):
@@ -49,10 +42,6 @@ class RecordingTab(QWidget):
     recording_stop_requested = Signal()
     recording_active_changed = Signal(bool)  # True while a recording is running
     busy_changed = Signal(bool)  # True while a recording is being started or stopped
-
-    # Below this share of the rate measured before Start, a topic is reported as slow
-    SLOW_TOPIC_SHARE = 0.6
-    SLOW_TOPIC_MIN_HZ = 1.0  # rates below this are too uneven to judge
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -271,14 +260,8 @@ class RecordingTab(QWidget):
 
     def _confirm_size(self, topic_names: List[str], camera_mode: str, free_bytes: int) -> bool:
         """Ask before a recording that fills the disk fast or records the same data twice."""
-        lidar_modes = self.settings_panel.lidar_modes()
-        switches = self.settings_panel.camera_switches()
-        bag = tuple(n for n in topic_names if should_include_in_rosbag(n, lidar_modes, camera_mode)
-                    or _image_of_camera_switched_off(n, switches))
-        laz = [n for n in topic_names if should_record_lidar_laz(n, lidar_modes)]
-        cameras = sum(switches.values()) if camera_mode in ("svo2", "both") else 0
-        plan = StartPlan(bag_topics=bag, laz_and_bag=tuple(n for n in laz if n in bag),
-                         laz_lidars=len(laz), svo2_cameras=cameras)
+        plan = start_plan(topic_names, self.settings_panel.lidar_modes(), camera_mode,
+                          self.settings_panel.camera_switches())
         report = start_report(plan, self._measured_gb_per_hour, free_bytes)
         return not report.worth_asking or confirm_start(self, report)
 
@@ -394,32 +377,13 @@ class RecordingTab(QWidget):
             self.status_panel.add_notice(
                 "No messages in the bag for: " + ", ".join(sorted(empty))
             )
-        slow = self._topics_slower_than_measured(bag_counts)
+        slow = slower_than_measured(bag_counts, self._measured_hz, self._recorder.last_duration_s)
         if slow:
             self.status_panel.add_notice(
                 "Recorded slower than measured before Start (data was lost on the way): "
                 + ", ".join(slow)
             )
 
-    def _topics_slower_than_measured(self, bag_counts: Dict[str, int]) -> List[str]:
-        """Topics the bag holds far fewer messages of than their measured rate implies.
-
-        Too many subscribers can make a driver (the ZED camera above all) publish
-        slower than it did before Start, and nothing else would say so.
-        """
-        duration = self._recorder.last_duration_s
-        if duration < 5:  # too short to tell a rate from
-            return []
-        slow = []
-        for topic, count in sorted(bag_counts.items()):
-            measured = self._measured_hz.get(topic, 0.0)
-            if not count or measured < self.SLOW_TOPIC_MIN_HZ:
-                continue
-            recorded = count / duration
-            if recorded < self.SLOW_TOPIC_SHARE * measured:
-                slow.append(f"{topic} {recorded:.1f}Hz of {measured:.1f}Hz")
-        return slow
-    
     def _on_message_recorded(self, topic_name: str, count: int):
         pass
     

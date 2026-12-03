@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Terminal recorder (ros2_bag_gui.cli) with the environment the baggui alias gets from
+# ~/.bashrc, so it also works from `ssh orin2 bagcli status` where .bashrc stops early.
+# Installed as ~/.local/bin/bagcli (symlink). Values already set in the shell win.
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-7}"
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+export CYCLONEDDS_URI="${CYCLONEDDS_URI:-file:///home/kimm/repos/ontariotech_koceti_jetson_docker/cyclonedds_spdp.xml}"
+source /opt/ros/humble/setup.bash
+source "$HOME/robot_ws/install/setup.bash"
+source "$HOME/hr35/install/setup.bash"  # excavator_msgs types, as for baggui
+exec python3 -m ros2_bag_gui.cli "$@"

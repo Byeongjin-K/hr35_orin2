@@ -20,6 +20,7 @@ setup(
     entry_points={
         'console_scripts': [
             'ros2_bag_gui = ros2_bag_gui.__main__:main',
+            'ros2_bag_cli = ros2_bag_gui.cli:main',
         ],
     },
 )
