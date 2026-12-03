@@ -10,6 +10,7 @@ from rclpy.executors import (
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
+from rclpy.signals import SignalHandlerOptions
 from rclpy.subscription import Subscription
 from rosidl_runtime_py.utilities import get_message
 from typing import Dict, Optional
@@ -70,7 +71,10 @@ class ROS2Thread(QThread):
 
     def run(self):
         try:
-            rclpy.init()
+            # The program handles SIGINT/SIGTERM itself and still needs this node to
+            # stop the ZED drivers' SVO2. rclpy's own handlers shut the context down
+            # first: a Ctrl+C or `bagcli stop` left the cabin driver recording (2026-12-03).
+            rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
             self._node = rclpy.create_node('ros2_bag_gui')
             # One thread: the callbacks hold the GIL anyway, and a thread pool
             # only adds a hand-off per message.
