@@ -26,6 +26,7 @@
       auto_whitebalance: true
       denoising: 50                    # ZED 기본값
       exposure_compensation: 50        # ZED 기본값=중립. 0은 -EV 바이어스라 어둡게 찍힘
+      publish_left_right: true         # 래퍼 v5.1+ 기본값 false. GUI 미리보기·도커 오버레이·bagcli가 left/right 영상을 씀
 
     depth:
       depth_mode: "NONE"               # 문자열이어야 함. 정수 0은 타입 불일치로 무시됨
@@ -51,6 +52,9 @@
       publish_imu_tf: false
       sensors_image_sync: false
       sensors_pub_rate: 10.0
+      publish_imu_raw: true            # 래퍼 v5.1+ 기본값 false. 기존 bag과 같은 토픽 구성 유지
+      publish_cam_imu_transf: true
+      publish_temp: true
 
     debug:
       sdk_verbose: 1

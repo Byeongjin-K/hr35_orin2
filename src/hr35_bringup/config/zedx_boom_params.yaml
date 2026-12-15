@@ -18,6 +18,7 @@
       self_calib: false               # 초기화 시간 단축/요인 제거
 
     video:
+      publish_left_right: true         # 래퍼 v5.1+ 기본값 false. bagcli가 left/right 영상을 씀
       # 수동값으로 Argus가 초기화에 실패하는 경우가 있어 일단 AUTO로
       auto_exposure_gain: true
       # 아래 수동 파라미터는 주석/삭제 (임시)
@@ -53,6 +54,9 @@
       publish_imu_tf: false
       sensors_image_sync: false
       sensors_pub_rate: 10.0             # 50→10 (tracking OFF이므로 최소한)
+      publish_imu_raw: true            # 래퍼 v5.1+ 기본값 false. 기존 bag과 같은 토픽 구성 유지
+      publish_cam_imu_transf: true
+      publish_temp: true
 
     debug:
       sdk_verbose: 1                  # 3→1 (로그 출력 부하 감소)
